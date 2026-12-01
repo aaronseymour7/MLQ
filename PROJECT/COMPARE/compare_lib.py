@@ -91,13 +91,17 @@ def run_qpf(H, ed, psi, eps, method="v3", Rs=(1, 2, 3, 4), ks=(1, 2, 3, 4, 6, 8,
                 res.append((X[:, 0], P[:, 0], ns))
             if all(1 - ed.fidelity(x) <= eps for x, _, _ in res):
                 X, P, ns = res[0]
-                cx = np.array([_qpf.pulse_counts(H, ed.E0, ed.W, n, N)[0] for n in ns] * R, float)
+                pc = {n: _qpf.pulse_counts(H, ed.E0, ed.W, n, N) for n in set(ns)}   # (CNOT, Rz, depth) per pulse
+                cx = np.array([pc[n][0] for n in ns] * R, float)
+                dep = np.array([pc[n][2] for n in ns] * R, float)      # pulses run one after another
                 reach = np.r_[1.0, P[:-1]]
                 p = float(P[-1])
                 out = dict(method=f"QPF ({method})", settings=f"{ds['m']} pulses x R={R}, {k} Trotter steps on longest",
                            queries=ds["m"] * R, trotter_steps=sum(ns) * R, p=p, infidelity=1 - ed.fidelity(X),
                            E=ed.energy(X), cx_attempt=cx.sum(), cx_per_success=cx.sum() / p,
                            cx_per_success_early_abort=float(cx @ reach) / p,
+                           depth_attempt=dep.sum(), depth_per_success=dep.sum() / p,
+                           depth_per_success_early_abort=float(dep @ reach) / p,
                            time_H_per_success=R * float(np.sum(ds["times"])) / ed.W / p, design=ds, state=X)
                 if best is None or out["cx_per_success"] < best["cx_per_success"]:
                     best = out
@@ -138,9 +142,11 @@ def run_qetu(H, ed, psi, eps, q, ns=(1, 2, 3, 4, 6, 8)):
             if all(1 - ed.fidelity(x) <= eps for x in Xs):
                 X = Xs[0]
                 p = float(np.real(X.conj() @ X))
-                cx = _qetu.query_counts(H, ed.E0, ed.W, n, N)[0] * d
+                qc_ = _qetu.query_counts(H, ed.E0, ed.W, n, N)
+                cx, dep = qc_[0] * d, qc_[2] * d
                 return dict(method="QETU", settings=f"d={d} queries, {d + 1} phases, {n} Trotter step(s)/query",
                             queries=d, trotter_steps=d * n, p=p, infidelity=1 - ed.fidelity(X), E=ed.energy(X),
                             cx_attempt=float(cx), cx_per_success=cx / p, cx_per_success_early_abort=np.nan,
+                            depth_attempt=float(dep), depth_per_success=dep / p, depth_per_success_early_abort=np.nan,
                             time_H_per_success=d * _qetu.TAU / ed.W / p, state=X)
     raise ValueError("no (d, n) found")
