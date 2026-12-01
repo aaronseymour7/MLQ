@@ -1,0 +1,7 @@
+numpy
+scipy
+pandas
+matplotlib
+qiskit
+pennylane
+pyqsp  # see the install note in README.md
