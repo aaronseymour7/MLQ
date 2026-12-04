@@ -16,7 +16,7 @@ ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 sys.path[:0] = [os.path.join(ROOT, d) for d in ("QSP", "QETU", "QPF")]
 import qetu as _qetu  # noqa: E402
 import qpf as _qpf  # noqa: E402
-from design import V5_C, best_design, design_v5, filt  # noqa: E402
+from design import V5_C, best_design, design, design_v5, filt  # noqa: E402
 from filter_design import minmax, sigmas, x_of  # noqa: E402
 from qsp_step import phases, response  # noqa: E402
 
@@ -57,27 +57,44 @@ def neel(N):
 
 
 # ---------- QPF ----------
-def run_qpf(H, ed, psi, eps, method="v3", Rs=(1, 2, 3, 4), ks=(1, 2, 3, 4, 6, 8, 12, 16)):
-    """method 'v3' / 'v4': authors' design (T = pi/gap, t_i <= T/3). 'v5': minimax design, no per-pulse cap, best of
-    T = c pi/gap over c in V5_C. Cheapest (R, k) passing eps at k, at the next k and with
-    the exact filter."""
+def _qpf_candidates(g, method, fixed_R):
+    """(label, design) pairs to try. v5: one per total time c in V5_C. v3/v4: the authors' choice of m (lowest design
+    cost), or, when R is fixed, every m = 4..12 so the pulse count can make up for the missing repeats."""
     if method == "v5":
-        outs = [run_qpf(H, ed, psi, eps, c, Rs, ks) for c in V5_C]
-        outs = [o for o in outs if o is not None]
-        return min(outs, key=lambda o: o["cx_per_success"]) if outs else None
-    N = ed.N
-    if not isinstance(method, str):                       # v5 at one total time T = c pi/gap
-        ds = design_v5(ed.gap / ed.W, method)
-        method = f"v5, T={method:g} pi/gap"
-    else:
-        ds = best_design(ed.gap / ed.W, method)
-    c = ed.V.conj().T @ psi
-    fE = filt(ds["times"], ds["phases"], (ed.E - ed.E0) / ed.W)
-    best, cache = None, {}
-    for R in Rs:
-        a = fE ** R * c
-        if 1 - abs(a[0]) ** 2 / np.sum(abs(a) ** 2) > eps:          # exact filter must pass
+        return [(f"v5, T={c:g} pi/gap", design_v5(g, c)) for c in V5_C]
+    if not fixed_R:
+        return [(method, best_design(g, method))]
+    out = []
+    for m in range(4, 13):
+        ds = design(g, m, method)
+        if method == "v3" and ds["f0"] ** 2 < 0.85:         # SLSQP exit with infeasible phases
             continue
+        out.append((f"{method}, m={ds['m']}", ds))
+    return out
+
+
+def run_qpf(H, ed, psi, eps, method="v3", Rs=(1, 2, 3, 4), ks=(1, 2, 3, 4, 6, 8, 12, 16), R=None):
+    """QPF on the global gap. method 'v3' / 'v4': authors' design (T = pi/gap, t_i <= T/3); 'v5': minimax, no
+    per-pulse cap, T = c pi/gap for c in V5_C. Picks the cheapest (design, R, k) that passes eps at k, at the next k,
+    and with the exact filter. R=1 (or any int) locks the block repetition; v3/v4 then also scan m = 4..12.
+    If nothing reaches eps, returns the setting with the lowest exact-filter infidelity (Trotter-converged k) and
+    meets_eps=False instead of None."""
+    N = ed.N
+    if R is not None:
+        Rs = (R,)
+    g = ed.gap / ed.W
+    c = ed.V.conj().T @ psi
+    lam = (ed.E - ed.E0) / ed.W
+    cands = []                                                  # (exact infidelity, label, design, R)
+    for label, ds in _qpf_candidates(g, method, R is not None):
+        fE = filt(ds["times"], ds["phases"], lam)
+        for RR in Rs:
+            a = fE ** RR * c
+            cands.append((1 - abs(a[0]) ** 2 / np.sum(abs(a) ** 2), label, ds, RR))
+
+    def trotter(label, ds, RR, accept):
+        """Smallest k in ks for which accept(infidelity at k, at the next k) holds; returns the result dict or None."""
+        cache = {}
         for i, k in enumerate(ks[:-1]):
             res = []
             for kk in (k, ks[i + 1]):
@@ -87,25 +104,37 @@ def run_qpf(H, ed, psi, eps, method="v3", Rs=(1, 2, 3, 4), ks=(1, 2, 3, 4, 6, 8,
                     cache[kk] = (ns, [_qpf.pulse_unitary(H, ed.E0, ed.W, t, d, n, N)
                                       for t, d, n in zip(ds["times"], ds["phases"], ns)])
                 ns, Us = cache[kk]
-                X, P = _qpf.run(Us * R, psi[:, None], N)
+                X, P = _qpf.run(Us * RR, psi[:, None], N)
                 res.append((X[:, 0], P[:, 0], ns))
-            if all(1 - ed.fidelity(x) <= eps for x, _, _ in res):
+            if accept(1 - ed.fidelity(res[0][0]), 1 - ed.fidelity(res[1][0])):
                 X, P, ns = res[0]
                 pc = {n: _qpf.pulse_counts(H, ed.E0, ed.W, n, N) for n in set(ns)}   # (CNOT, Rz, depth) per pulse
-                cx = np.array([pc[n][0] for n in ns] * R, float)
-                dep = np.array([pc[n][2] for n in ns] * R, float)      # pulses run one after another
+                cx = np.array([pc[n][0] for n in ns] * RR, float)
+                dep = np.array([pc[n][2] for n in ns] * RR, float)     # pulses run one after another
                 reach = np.r_[1.0, P[:-1]]
                 p = float(P[-1])
-                out = dict(method=f"QPF ({method})", settings=f"{ds['m']} pulses x R={R}, {k} Trotter steps on longest",
-                           queries=ds["m"] * R, trotter_steps=sum(ns) * R, p=p, infidelity=1 - ed.fidelity(X),
-                           E=ed.energy(X), cx_attempt=cx.sum(), cx_per_success=cx.sum() / p,
-                           cx_per_success_early_abort=float(cx @ reach) / p,
-                           depth_attempt=dep.sum(), depth_per_success=dep.sum() / p,
-                           depth_per_success_early_abort=float(dep @ reach) / p,
-                           time_H_per_success=R * float(np.sum(ds["times"])) / ed.W / p, design=ds, state=X)
-                if best is None or out["cx_per_success"] < best["cx_per_success"]:
-                    best = out
-                break
+                return dict(method=f"QPF ({label})", settings=f"{ds['m']} pulses x R={RR}, {k} Trotter steps on longest",
+                            queries=ds["m"] * RR, trotter_steps=sum(ns) * RR, p=p, infidelity=1 - ed.fidelity(X),
+                            E=ed.energy(X), cx_attempt=cx.sum(), cx_per_success=cx.sum() / p,
+                            cx_per_success_early_abort=float(cx @ reach) / p,
+                            depth_attempt=dep.sum(), depth_per_success=dep.sum() / p,
+                            depth_per_success_early_abort=float(dep @ reach) / p,
+                            time_H_per_success=RR * float(np.sum(ds["times"])) / ed.W / p, design=ds, state=X,
+                            meets_eps=True)
+        return None
+
+    best = None
+    for inf_exact, label, ds, RR in cands:
+        if inf_exact > eps:                                     # exact filter must pass
+            continue
+        out = trotter(label, ds, RR, lambda a, b: a <= eps and b <= eps)
+        if out is not None and (best is None or out["cx_per_success"] < best["cx_per_success"]):
+            best = out
+    if best is None:                                            # nothing reaches eps: report the closest
+        inf_exact, label, ds, RR = min(cands, key=lambda x: x[0])
+        best = trotter(label, ds, RR, lambda a, b: abs(a - b) <= 0.1 * b)
+        best["meets_eps"] = False
+        best["settings"] += f"  [does NOT reach eps={eps:g}: best exact-filter 1-F = {inf_exact:.1e}]"
     return best
 
 
